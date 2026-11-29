@@ -198,3 +198,22 @@ def test_target_mode_in_ui(app):
     app.update()
     assert not app.target_btn.winfo_ismapped()
     app.withdraw()
+
+
+def test_fit_to_small_screen_shrinks_fonts(app):
+    """画面に収まらない環境では文字を縮小し、全画面が作業領域に収まる。"""
+    seed_demo(app.repo, TODAY)
+    app.refresh()
+    full_w, full_h = app.required_size()
+    small = (int(full_w * 0.8), int(full_h * 0.8))
+    try:
+        app.fit_to_screen(small)
+        assert app.font_scale < 1.0
+        w, h = app.required_size()
+        assert w <= small[0] and h <= small[1]
+        for name in app.screens:  # 作り直した後も全画面を表示できる
+            app.show(name)
+    finally:
+        app.fit_to_screen((100000, 100000))  # 十分広ければ元の倍率に戻る
+    assert app.font_scale == 1.0
+    assert app.screens["main"].day_label.cget("font").split()[-2:] == ["18", "bold"]

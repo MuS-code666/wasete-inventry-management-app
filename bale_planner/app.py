@@ -40,8 +40,18 @@ BORDER = "#d0d7de"
 BUTTON_BG = "#e6ebf1"  # 押せる場所が分かるよう背景と区別する
 
 
+# 文字の倍率。画面に収まらない環境では App.fit_to_screen が下げる（ピクセル指定の余白は変えない）
+_font_scale = 1.0
+MIN_FONT_SCALE = 0.5
+
+
 def f(size: int, weight: str = "normal"):
-    return (FONT, size, weight)
+    return (FONT, max(8, round(size * _font_scale)), weight)
+
+
+def px(n: int) -> int:
+    """表の列幅などピクセル指定の大きさを文字の倍率に合わせる。"""
+    return max(1, round(n * _font_scale))
 
 
 def fmt_date(d: dt.date) -> str:
@@ -247,11 +257,16 @@ class DateDialog(_Dialog):
 
 
 class App(tk.Tk):
-    def __init__(self, repo: Repository, today: dt.date | None = None, fullscreen: bool = False):
+    def __init__(self, repo: Repository, today: dt.date | None = None, fullscreen: bool = False,
+                 font_scale: float = 1.0):
         super().__init__()
         self.repo = repo
         self.today = today or dt.date.today()
         self.view: PlanView | None = None
+        self.fullscreen = fullscreen
+        self.base_scale = font_scale
+        self.font_scale = font_scale
+        _set_font_scale(font_scale)
         self.title(f"ベール製造計画  v{__version__}")
         try:
             self.iconbitmap(default=str(ICON_PATH))
@@ -267,7 +282,16 @@ class App(tk.Tk):
         if fullscreen:
             self.attributes("-fullscreen", True)
             self.bind("<F11>", lambda e: self.attributes("-fullscreen", not self.attributes("-fullscreen")))
+        self.current = "main"
+        self._build()
+        self.fit_to_screen()
+
+    def _build(self):
+        """画面部品をすべて作る（文字の倍率を変えたときは作り直す）。"""
+        for child in self.winfo_children():
+            child.destroy()
         self._style()
+        repo = self.repo
 
         header = tk.Frame(self, bg=CARD, padx=16, pady=8, highlightthickness=1, highlightbackground=BORDER)
         header.pack(fill="x")
@@ -296,12 +320,65 @@ class App(tk.Tk):
             "ship": ShipmentScreen(self.content, self),
             "settings": SettingsScreen(self.content, self),
         }
-        self.nav_var = tk.StringVar(value="main")
+        self.nav_var = tk.StringVar(value=self.current)
         Segmented(nav, [("main", "今日"), ("plan", "2週間計画"), ("ship", "出荷予定"), ("settings", "設定")],
                   self.nav_var, command=self.show, size=17, bg=CARD, wrap=1).pack(fill="x")
-        self.current = "main"
         self.refresh()
-        self.show("main")
+        self.show(self.current)
+
+    # ---- 画面サイズへの合わせ込み ------------------------------------------
+
+    def available_size(self) -> tuple[int, int]:
+        """ウィンドウの中身に使える大きさ（作業領域からタイトルバーを除く）。"""
+        if self.fullscreen:
+            return self.winfo_screenwidth(), self.winfo_screenheight()
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+            gm = ctypes.windll.user32.GetSystemMetrics
+            caption = gm(4) + gm(33) + gm(92)  # SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER
+            w, h = rect.right - rect.left, rect.bottom - rect.top - caption
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+        return self.winfo_screenwidth(), self.winfo_screenheight() - 80
+
+    def required_size(self) -> tuple[int, int]:
+        """全画面を順に表示して、中身が必要とする最大の大きさを測る。"""
+        current = self.current
+        w = h = 0
+        for name in self.screens:
+            self.show(name)
+            self.update_idletasks()
+            w, h = max(w, self.winfo_reqwidth()), max(h, self.winfo_reqheight())
+        self.show(current)
+        return w, h
+
+    def fit_to_screen(self, available: tuple[int, int] | None = None):
+        """画面からはみ出す環境（低解像度・DPI設定の食い違いなど）では文字を縮小して作り直す。"""
+        aw, ah = available or self.available_size()
+        self.minsize(min(1024, aw), min(700, ah))
+        scale = self.base_scale
+        if abs(scale - self.font_scale) > 1e-6:
+            self._apply_scale(scale)
+        for _ in range(5):  # 余白は縮まないため、収まるまで数回繰り返す
+            rw, rh = self.required_size()
+            if rw <= aw and rh <= ah:
+                break
+            new = max(MIN_FONT_SCALE, scale * min(aw / rw, ah / rh) * 0.97)
+            if new >= scale - 0.01:
+                break
+            scale = new
+            self._apply_scale(scale)
+
+    def _apply_scale(self, scale: float):
+        self.font_scale = scale
+        _set_font_scale(scale)
+        self._build()
 
     def _style(self):
         s = ttk.Style(self)
@@ -399,6 +476,11 @@ class App(tk.Tk):
 OCC_FILL = {"normal": PRIMARY, "warn": "#fab219", "over": "#d03b3b"}
 OCC_TRACK = {"normal": "#d6e4fb", "warn": "#fdecc3", "over": "#f6d0d0"}
 OCC_WARN_PCT = 85  # これ以上で「上限に近い」
+
+
+def _set_font_scale(scale: float):
+    global _font_scale
+    _font_scale = scale
 
 
 class OccupancyRing(tk.Canvas):
@@ -679,7 +761,7 @@ class PlanScreen(Screen):
         for key, label, width in self.COLS:
             anchor = "center" if key.endswith("inv") else "w"
             self.tree.heading(key, text=label, anchor=anchor)
-            self.tree.column(key, width=width, anchor=anchor, stretch=True)
+            self.tree.column(key, width=px(width), anchor=anchor, stretch=True)
         self.tree.tag_configure("holiday", background=HOLIDAY_BG)
         self.tree.tag_configure("error", background=DANGER_BG)
         self.tree.tag_configure("locked", background=LOCK_BG)
@@ -833,7 +915,7 @@ class ShipmentScreen(Screen):
         self.tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings", selectmode="browse")
         for key, label, width in cols:
             self.tree.heading(key, text=label)
-            self.tree.column(key, width=width, anchor="w")
+            self.tree.column(key, width=px(width), anchor="w")
         self.tree.tag_configure("bad", background=DANGER_BG)
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
@@ -1037,7 +1119,7 @@ class SettingsScreen(Screen):
         self.ctree = ttk.Treeview(carriers, columns=("name", "load", "active"), show="headings", height=6, selectmode="browse")
         for k, t, w in (("name", "業者名", 120), ("load", "積載/台", 80), ("active", "状態", 70)):
             self.ctree.heading(k, text=t)
-            self.ctree.column(k, width=w)
+            self.ctree.column(k, width=px(w))
         self.ctree.pack(fill="x", pady=6)
         self.ctree.bind("<<TreeviewSelect>>", lambda e: self._load_carrier())
         tk.Label(carriers, text="業者名", font=f(13), bg=CARD, fg=MUTED).pack(anchor="w")
@@ -1062,8 +1144,8 @@ class SettingsScreen(Screen):
         self.otree = ttk.Treeview(cal, columns=("date", "kind"), show="headings", height=8, selectmode="browse")
         self.otree.heading("date", text="日付")
         self.otree.heading("kind", text="種別")
-        self.otree.column("date", width=120)
-        self.otree.column("kind", width=120)
+        self.otree.column("date", width=px(120))
+        self.otree.column("kind", width=px(120))
         self.otree.pack(fill="x", pady=6)
         button(cal, "臨時休業日を追加", lambda: self._add_override("closure"), size=15).pack(fill="x", pady=3)
         button(cal, "臨時稼働日を追加", lambda: self._add_override("workday"), size=15).pack(fill="x", pady=3)
@@ -1212,6 +1294,8 @@ def main(argv=None):
     p.add_argument("--demo", action="store_true", help="デモデータ入りの一時データベースで起動")
     p.add_argument("--today", help="今日の日付を指定（動作確認用） YYYY-MM-DD")
     p.add_argument("--fullscreen", action="store_true", help="全画面で起動（F11で切替）")
+    p.add_argument("--scale", type=float, default=1.0,
+                   help="文字の倍率（例 0.8）。画面に収まらない場合は起動時にさらに自動で縮小する")
     p.add_argument("--check", metavar="FILE", help="起動せずに動作確認し、結果を FILE に書いて終了（配布後の確認用）")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     if sys.stdout is None:  # exe（ウィンドウ版）では標準出力がないため、--help 等の出力先を用意する
@@ -1236,7 +1320,7 @@ def main(argv=None):
         seed_demo(repo, today)
     else:
         repo = Repository(args.db or default_db_path())
-    app = App(repo, today, fullscreen=args.fullscreen)
+    app = App(repo, today, fullscreen=args.fullscreen, font_scale=args.scale)
     app.mainloop()
 
 
