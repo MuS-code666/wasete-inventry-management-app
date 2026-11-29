@@ -74,8 +74,9 @@ def _now() -> str:
 
 class Repository:
     def __init__(self, path: str | Path = ":memory:"):
-        if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = None if path == ":memory:" else Path(path)
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -92,7 +93,18 @@ class Repository:
         """古いバージョンで作ったデータベースに不足している列を足す。"""
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(carriers)")}
         if "deleted" not in cols:
+            self._backup("v0.1.0")
             self.conn.execute("ALTER TABLE carriers ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+
+    def _backup(self, label: str) -> None:
+        """形式を変える前に、元のデータベースを同じフォルダへ複製しておく（万一の戻し用）。"""
+        if not self.path:
+            return
+        dest = self.path.with_name(f"{self.path.stem}.backup-{label}-{dt.datetime.now():%Y%m%d%H%M%S}{self.path.suffix}")
+        bk = sqlite3.connect(str(dest))
+        with bk:
+            self.conn.backup(bk)
+        bk.close()
 
     def close(self) -> None:
         self.conn.close()

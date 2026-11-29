@@ -59,6 +59,15 @@ def test_old_database_is_migrated(tmp_path):
     con.close()
     repo = Repository(path)
     assert [c.name for c in repo.list_carriers()] == ["X社"]  # 既存の業者を保ち、初期業者を足さない
+    backups = list(tmp_path.glob("old.backup-v0.1.0-*.db"))
+    assert len(backups) == 1  # 形式を変える前の複製を残す
+    con = sqlite3.connect(backups[0])
+    assert con.execute("SELECT name FROM carriers").fetchall() == [("X社",)]
+    assert "deleted" not in {r[1] for r in con.execute("PRAGMA table_info(carriers)")}
+    con.close()
+    repo.close()
+    repo = Repository(path)  # 2回目以降は複製しない
+    assert len(list(tmp_path.glob("old.backup-*"))) == 1
     repo.delete_carrier(repo.list_carriers()[0].id, TODAY)
     assert repo.list_carriers() == []
 
