@@ -31,6 +31,7 @@ def app(_app):
     _app.repo = Repository()
     _app.mode_var.set(Mode.MIN.value)
     _app.screens["ship"].new()
+    _app.screens["settings"].new_carrier()
     _app.show("main")
     _app.refresh()
     return _app
@@ -140,6 +141,69 @@ def test_settings_screen(app):
     scr.cload = 36
     scr.save_carrier()
     assert [c.name for c in app.repo.list_carriers()][-1] == "D社"
+
+
+def test_carrier_register_is_clear(app):
+    """新規登録は「登録する」で確定し、続けて押しても二重登録しない。"""
+    app.show("settings")
+    scr = app.screens["settings"]
+    scr.new_carrier()
+    assert scr.csave_btn.cget("text") == "登録する"
+    assert "新規登録" in scr.cform_title.cget("text")
+    assert str(scr.cdelete_btn.cget("state")) == "disabled"
+    scr.cname.insert(0, "D社")
+    assert scr.save_carrier()
+    assert "「D社」を登録しました" in scr.cmessage.cget("text")
+    assert scr.save_carrier()  # 2回押しても1件
+    names = [c.name for c in app.repo.list_carriers()]
+    assert names.count("D社") == 1
+    d = next(c for c in app.repo.list_carriers() if c.name == "D社")
+    assert scr.ctree.selection() == (str(d.id),)
+    assert scr.csave_btn.cget("text") == "変更を保存"
+    assert "D社" in scr.cform_title.cget("text")
+    assert str(scr.cdelete_btn.cget("state")) == "normal"
+
+
+def test_carrier_duplicate_name_rejected(app, monkeypatch):
+    from bale_planner import app as appmod
+
+    warned = []
+    monkeypatch.setattr(appmod.messagebox, "showwarning", lambda *a, **k: warned.append(a))
+    scr = app.screens["settings"]
+    scr.new_carrier()
+    scr.cname.insert(0, "A社")
+    assert not scr.save_carrier()
+    assert warned and [c.name for c in app.repo.list_carriers()].count("A社") == 1
+
+
+def test_carrier_delete(app, monkeypatch):
+    from bale_planner import app as appmod
+    from bale_planner.models import Shipment
+
+    warned = []
+    monkeypatch.setattr(appmod.messagebox, "showwarning", lambda *a, **k: warned.append(a))
+    app.show("settings")
+    scr = app.screens["settings"]
+    a, b, c = app.repo.list_carriers()
+    app.repo.save_shipment(Shipment(TODAY + dt.timedelta(days=3), Slot.AM, a, 1))  # 今後の予定あり
+    app.repo.save_shipment(Shipment(TODAY - dt.timedelta(days=3), Slot.AM, b, 1))  # 過去の予定のみ
+    app.refresh()
+
+    scr.ctree.selection_set(str(a.id)); scr._load_carrier()
+    assert not scr.delete_carrier(confirm=False)  # 今後の出荷予定で使用中は削除不可
+    assert warned and "1 件" in warned[0][1]
+    assert a.id in [x.id for x in app.repo.list_carriers()]
+
+    scr.ctree.selection_set(str(b.id)); scr._load_carrier()
+    assert scr.delete_carrier(confirm=False)
+    assert b.id not in [x.id for x in app.repo.list_carriers()]
+    assert app.repo.list_shipments()[0].carrier.name == "B社"  # 過去の出荷予定は残る
+    assert "削除しました" in scr.cmessage.cget("text") and scr.carrier_id is None
+
+    scr.ctree.selection_set(str(c.id)); scr._load_carrier()
+    assert scr.delete_carrier(confirm=False)
+    assert [x.name for x in app.repo.list_carriers()] == ["A社"]
+    assert app.screens["ship"]._carriers().keys() == {str(a.id)}  # 出荷予定の選択肢からも消える
 
 
 def test_number_dialog_logic(app):

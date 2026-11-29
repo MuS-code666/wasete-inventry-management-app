@@ -1122,6 +1122,10 @@ class SettingsScreen(Screen):
             self.ctree.column(k, width=px(w))
         self.ctree.pack(fill="x", pady=6)
         self.ctree.bind("<<TreeviewSelect>>", lambda e: self._load_carrier())
+        button(carriers, "＋ 新しい業者を追加", self.new_carrier, size=15).pack(fill="x", pady=(0, 6))
+        # 入力欄の見出し。新規か編集中かを常に表示し、「保存しないと登録されない」ことを示す
+        self.cform_title = tk.Label(carriers, text="", font=f(15, "bold"), bg=CARD, fg=TEXT, anchor="w")
+        self.cform_title.pack(fill="x")
         tk.Label(carriers, text="業者名", font=f(13), bg=CARD, fg=MUTED).pack(anchor="w")
         self.cname = tk.Entry(carriers, font=f(16), relief="solid", bd=1)
         self.cname.pack(fill="x")
@@ -1135,9 +1139,14 @@ class SettingsScreen(Screen):
         Segmented(carriers, [("1", "有効"), ("0", "無効")], self.cactive, bg=CARD, size=14).pack(anchor="w")
         cb = tk.Frame(carriers, bg=CARD)
         cb.pack(fill="x", pady=(8, 0))
-        button(cb, "保存", self.save_carrier, kind="primary", size=15).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        button(cb, "新規", self.new_carrier, size=15).pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self.csave_btn = button(cb, "", self.save_carrier, kind="primary", size=15)
+        self.csave_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.cdelete_btn = button(cb, "削除", self.delete_carrier, kind="danger", size=15)
+        self.cdelete_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self.cmessage = tk.Label(carriers, text="", font=f(13, "bold"), bg=CARD, fg=PRIMARY, anchor="w", justify="left")
+        self.cmessage.pack(fill="x", pady=(6, 0))
         self.carrier_id: int | None = None
+        self._update_carrier_form()
 
         cal = card(self, "臨時休業日・臨時稼働日")
         cal.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
@@ -1190,16 +1199,34 @@ class SettingsScreen(Screen):
     # 運搬業者
     def _load_carrier(self):
         sel = self.ctree.selection()
-        if not sel:
+        if not sel or int(sel[0]) == self.carrier_id:  # 保存後の選択し直しでは完了メッセージを残す
             return
-        c = next(c for c in self.app.repo.list_carriers() if c.id == int(sel[0]))
+        c = next((c for c in self.app.repo.list_carriers() if c.id == int(sel[0])), None)
+        if c is None:
+            return
         self.carrier_id, self.cload = c.id, c.standard_load
         self.cname.delete(0, "end")
         self.cname.insert(0, c.name)
         self.cactive.set("1" if c.active else "0")
+        self._refresh_cactive()
+        self.cmessage.configure(text="")
+        self._update_carrier_form()
+
+    def _refresh_cactive(self):
         for seg in _descendants(self):
             if isinstance(seg, Segmented) and seg.var is self.cactive:
                 seg.refresh()
+
+    def _update_carrier_form(self):
+        """新規登録か編集中かに合わせて、見出し・ボタンの文言・削除の可否を切り替える。"""
+        editing = self.carrier_id is not None
+        if editing:
+            name = next((c.name for c in self.app.repo.list_carriers() if c.id == self.carrier_id), "")
+            self.cform_title.configure(text=f"「{name}」を編集中", fg=TEXT)
+        else:
+            self.cform_title.configure(text="新規登録（入力後「登録する」を押す）", fg=PRIMARY)
+        self.csave_btn.configure(text="変更を保存" if editing else "登録する")
+        self.cdelete_btn.configure(state="normal" if editing else "disabled")
         self.cload_btn.configure(text=f"{self.cload} ベール")
 
     def _edit_load(self):
@@ -1208,19 +1235,60 @@ class SettingsScreen(Screen):
             self.cload = res
             self.cload_btn.configure(text=f"{self.cload} ベール")
 
-    def new_carrier(self):
+    def new_carrier(self, message: str = ""):
+        """入力欄を空にして新規登録の状態にする（この時点ではまだ登録されない）。"""
         self.carrier_id, self.cload = None, 40
         self.cname.delete(0, "end")
+        self.cactive.set("1")
+        self._refresh_cactive()
         self.ctree.selection_remove(self.ctree.selection())
-        self.cload_btn.configure(text=f"{self.cload} ベール")
+        self.cmessage.configure(text=message)
+        self._update_carrier_form()
+        self.cname.focus_set()
 
-    def save_carrier(self):
+    def save_carrier(self) -> bool:
         name = self.cname.get().strip()
         if not name:
             messagebox.showwarning("入力不足", "業者名を入力してください", parent=self)
-            return
-        self.app.repo.save_carrier(Carrier(name, self.cload, self.cactive.get() == "1", self.carrier_id))
+            self.cname.focus_set()
+            return False
+        dup = [c for c in self.app.repo.list_carriers() if c.name == name and c.id != self.carrier_id]
+        if dup:
+            messagebox.showwarning("登録済み", f"「{name}」はすでに登録されています。一覧から選んで編集してください", parent=self)
+            return False
+        is_new = self.carrier_id is None
+        c = self.app.repo.save_carrier(Carrier(name, self.cload, self.cactive.get() == "1", self.carrier_id))
+        self.carrier_id = c.id  # 続けて押しても二重に登録しない
         self.app.refresh()
+        if self.ctree.exists(str(c.id)):
+            self.ctree.selection_set(str(c.id))
+            self.ctree.see(str(c.id))
+        self._update_carrier_form()
+        self.cmessage.configure(text=f"✔ 「{name}」を{'登録しました' if is_new else '保存しました'}")
+        return True
+
+    def delete_carrier(self, confirm: bool = True) -> bool:
+        if self.carrier_id is None:
+            return False
+        c = next((c for c in self.app.repo.list_carriers() if c.id == self.carrier_id), None)
+        if c is None:
+            return False
+        upcoming = self.app.repo.count_carrier_shipments(c.id, since=self.app.today)
+        if upcoming:
+            messagebox.showwarning(
+                "削除できません",
+                f"「{c.name}」は今日以降の出荷予定 {upcoming} 件で使われています。\n"
+                "「出荷予定」画面でその予定を削除するか別の業者に変更してから、もう一度削除してください。\n\n"
+                "すぐに選べなくしたい場合は「無効」にして「変更を保存」を押してください。",
+                parent=self,
+            )
+            return False
+        if confirm and not messagebox.askyesno("削除の確認", f"「{c.name}」を削除しますか？", parent=self):
+            return False
+        self.app.repo.delete_carrier(c.id, self.app.today)
+        self.app.refresh()
+        self.new_carrier(message=f"✔ 「{c.name}」を削除しました")
+        return True
 
     # カレンダー
     def add_override(self, date: dt.date, kind: str):

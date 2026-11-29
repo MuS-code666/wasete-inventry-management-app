@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS carriers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     standard_load INTEGER NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS calendar_overrides (
     date TEXT PRIMARY KEY,
@@ -79,9 +80,19 @@ class Repository:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
-        if not self.conn.execute("SELECT 1 FROM carriers LIMIT 1").fetchone():
-            self.conn.executemany("INSERT INTO carriers(name, standard_load) VALUES (?, ?)", DEFAULT_CARRIERS)
+        self._migrate()
+        # 初期業者は最初の1回だけ入れる（全業者を削除した後に復活させない）
+        if not self.conn.execute("SELECT 1 FROM settings WHERE key = 'carriers_seeded'").fetchone():
+            if not self.conn.execute("SELECT 1 FROM carriers LIMIT 1").fetchone():
+                self.conn.executemany("INSERT INTO carriers(name, standard_load) VALUES (?, ?)", DEFAULT_CARRIERS)
+            self.conn.execute("INSERT INTO settings(key, value) VALUES ('carriers_seeded', '1')")
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """古いバージョンで作ったデータベースに不足している列を足す。"""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(carriers)")}
+        if "deleted" not in cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()
@@ -120,9 +131,33 @@ class Repository:
 
     # ---- 運搬業者 ------------------------------------------------------------
 
-    def list_carriers(self, active_only: bool = False) -> list[Carrier]:
-        sql = "SELECT * FROM carriers" + (" WHERE active = 1" if active_only else "") + " ORDER BY id"
+    def list_carriers(self, active_only: bool = False, include_deleted: bool = False) -> list[Carrier]:
+        where = [] if include_deleted else ["deleted = 0"]
+        if active_only:
+            where.append("active = 1")
+        sql = "SELECT * FROM carriers" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
         return [Carrier(r["name"], r["standard_load"], bool(r["active"]), r["id"]) for r in self.conn.execute(sql)]
+
+    def count_carrier_shipments(self, carrier_id: int, since: dt.date | None = None) -> int:
+        sql, args = "SELECT COUNT(*) FROM shipments WHERE carrier_id = ?", [carrier_id]
+        if since:
+            sql += " AND date >= ?"
+            args.append(since.isoformat())
+        return self.conn.execute(sql, args).fetchone()[0]
+
+    def delete_carrier(self, carrier_id: int, today: dt.date) -> None:
+        """業者を削除する。今日以降の出荷予定で使われている場合は ValueError。
+
+        過去の出荷予定にだけ使われている場合は、履歴を残すため一覧から隠す（論理削除）。
+        """
+        upcoming = self.count_carrier_shipments(carrier_id, since=today)
+        if upcoming:
+            raise ValueError(f"今日以降の出荷予定が {upcoming} 件あります")
+        if self.count_carrier_shipments(carrier_id):
+            self.conn.execute("UPDATE carriers SET deleted = 1, active = 0 WHERE id = ?", (carrier_id,))
+        else:
+            self.conn.execute("DELETE FROM carriers WHERE id = ?", (carrier_id,))
+        self.conn.commit()
 
     def save_carrier(self, c: Carrier) -> Carrier:
         if c.id is None:
@@ -164,7 +199,7 @@ class Repository:
     # ---- 出荷予定 ------------------------------------------------------------
 
     def list_shipments(self, start: dt.date | None = None, end: dt.date | None = None) -> list[Shipment]:
-        carriers = {c.id: c for c in self.list_carriers()}
+        carriers = {c.id: c for c in self.list_carriers(include_deleted=True)}
         sql, args = "SELECT * FROM shipments WHERE 1=1", []
         if start:
             sql += " AND date >= ?"

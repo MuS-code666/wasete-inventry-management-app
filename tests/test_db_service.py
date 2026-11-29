@@ -23,6 +23,46 @@ def test_defaults_and_settings_roundtrip(tmp_path):
     assert len(repo.list_carriers()) == 3  # 初期データは重複して入らない
 
 
+def test_carrier_delete_rules(tmp_path):
+    import pytest
+
+    path = tmp_path / "t.db"
+    repo = Repository(path)
+    a, b, c = repo.list_carriers()
+    repo.save_shipment(Shipment(TODAY, Slot.AM, a, 1))
+    repo.save_shipment(Shipment(TODAY - dt.timedelta(days=1), Slot.AM, b, 1))
+    with pytest.raises(ValueError):
+        repo.delete_carrier(a.id, TODAY)  # 今日の出荷予定で使用中
+    repo.delete_carrier(b.id, TODAY)  # 過去分のみ → 一覧から隠す
+    repo.delete_carrier(c.id, TODAY)  # 未使用 → 削除
+    assert [x.name for x in repo.list_carriers()] == ["A社"]
+    assert [x.name for x in repo.list_carriers(include_deleted=True)] == ["A社", "B社"]
+    assert {s.carrier.name for s in repo.list_shipments()} == {"A社", "B社"}
+    repo.delete_shipment(repo.list_shipments(TODAY)[0].id)
+    repo.delete_carrier(a.id, TODAY)
+    repo.close()
+    repo = Repository(path)  # 全部削除しても再起動で初期業者が復活しない
+    assert repo.list_carriers() == []
+
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE carriers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                               standard_load INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+        INSERT INTO carriers(name, standard_load) VALUES ('X社', 30);
+    """)
+    con.commit()
+    con.close()
+    repo = Repository(path)
+    assert [c.name for c in repo.list_carriers()] == ["X社"]  # 既存の業者を保ち、初期業者を足さない
+    repo.delete_carrier(repo.list_carriers()[0].id, TODAY)
+    assert repo.list_carriers() == []
+
+
 def test_shipments_crud():
     repo = Repository()
     a = repo.list_carriers()[0]
